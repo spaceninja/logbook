@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import { absorbTwin, findBookTwin } from '../shared/import/bookTwin';
+import { reportEditionChanges } from '../shared/import/goodreadsEditionReport';
 import {
 	inferReadDates,
 	mergeSyncedBook,
@@ -9,7 +10,11 @@ import {
 	type SyncedBook,
 	type SyncShelf,
 } from '../shared/import/goodreadsSync';
-import { parseWidget, widgetUrl } from '../shared/import/goodreadsWidget';
+import {
+	parseWidget,
+	widgetUrl,
+	type WidgetShelf,
+} from '../shared/import/goodreadsWidget';
 import type { BookMetadata, Item } from '../shared/types/item';
 import { makeBookId } from '../shared/utils/itemId';
 import { coverWidth } from './lib/coverSize';
@@ -35,12 +40,13 @@ import { tryRecordSyncRun, type SyncRunInput } from './lib/syncRuns';
  *
  * Run:      npm run sync:goodreads
  * Preview:  npm run sync:goodreads -- --dry-run
+ * Report:   npm run sync:goodreads -- --report-edition-changes
  *
  * Requires GOODREADS_USER_ID and FIREBASE_SERVICE_ACCOUNT.
  */
 
 /** Fetch and parse one shelf's widget; throws on a bad response. */
-async function fetchShelf(shelf: SyncShelf): Promise<SyncedBook[]> {
+async function fetchWidgetShelf(shelf: SyncShelf): Promise<WidgetShelf> {
 	const userId = requireEnv('GOODREADS_USER_ID');
 	// Unique per request — Goodreads caches the rendered widget per id.
 	const widgetId = `${Date.now()}${SYNC_SHELVES.indexOf(shelf)}`;
@@ -50,7 +56,11 @@ async function fetchShelf(shelf: SyncShelf): Promise<SyncedBook[]> {
 	if (!response.ok) {
 		throw new Error(`${shelf} widget: HTTP ${response.status}`);
 	}
-	const { books, skipped } = parseWidget(await response.text(), shelf);
+	return parseWidget(await response.text(), shelf);
+}
+
+async function fetchShelf(shelf: SyncShelf): Promise<SyncedBook[]> {
+	const { books, skipped } = await fetchWidgetShelf(shelf);
 	for (const title of skipped) {
 		console.log(`  ? ${title} (${shelf}): no cover, so no book id — skipped`);
 	}
@@ -114,8 +124,8 @@ async function measureCovers(
  *
  * Only runs when a shelf actually holds a book we've never seen, so the steady
  * state (no new books) costs nothing. Candidates exclude anything already keyed by
- * Goodreads: two Goodreads documents for one book is a duplicate on the *shelf*,
- * which is the owner's to resolve there, not ours to merge away silently.
+ * Goodreads. Edition relationships between those documents are handled by the
+ * separate read-only report.
  */
 async function findTwins(
 	books: Map<string, SyncedBook>,
@@ -164,6 +174,7 @@ function changedFields(prev: Item, next: Item): string[] {
 }
 
 const dryRun = process.argv.includes('--dry-run');
+const reportOnly = process.argv.includes('--report-edition-changes');
 
 /**
  * What the run has managed so far, so the failure path can record real counts
@@ -178,6 +189,11 @@ const progress: SyncRunInput = {
 };
 
 async function main(): Promise<void> {
+	if (reportOnly) {
+		console.log(await reportEditionChanges(fetchWidgetShelf, readBooks));
+		return;
+	}
+
 	console.log(`Firebase project: ${projectId()}`);
 
 	// All shelves first: if any fetch/parse fails the whole run aborts before a
@@ -336,16 +352,23 @@ async function main(): Promise<void> {
 	);
 }
 
-// A dry run is never recorded: it writes nothing, so letting it reset the
+// A read-only run is never recorded: it writes nothing, so letting it reset the
 // staleness clock would mask a job that had stopped doing real work. Recording
 // is best-effort on both paths — a failed health write must not turn an
 // otherwise-good sync into a failed job, and staleness catches a silent one
 // within 36 hours. (#126)
 main()
 	.then(async () => {
-		if (!dryRun) await tryRecordSyncRun('goodreads', progress);
+		if (!dryRun && !reportOnly) await tryRecordSyncRun('goodreads', progress);
 	})
 	.catch(async (error: unknown) => {
+		if (reportOnly) {
+			console.error(
+				'Goodreads edition report failed while reading widget windows or stored books.',
+			);
+			process.exit(1);
+		}
+
 		console.error('Goodreads sync failed:', error);
 		if (!dryRun) {
 			await tryRecordSyncRun('goodreads', {
